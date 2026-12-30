@@ -1,0 +1,156 @@
+<!--
+  about.html - the body of the "About" tab
+
+  This file is not served from a disk: the board has none. When the
+  program is built, the assembler copies this file, byte for byte,
+  into the program itself (see ".incbin" in web.c). web.c sends the
+  HTTP header and the tabs, then these bytes.
+
+  The page shows doc/overview.md, which is built into the program
+  the same way. That document is "Markdown": plain text with simple
+  marks such as # for a heading. A browser cannot show Markdown by
+  itself, so the script below fetches the text from the board and
+  turns it into HTML. It only knows the handful of marks that
+  overview.md really uses.
+
+  Keep this file plain ASCII.
+-->
+<style>
+#doc{max-width:70em;line-height:1.45}
+#doc pre{background:#f4f4f4;padding:8px;overflow-x:auto;line-height:1.2;
+ font-family:Consolas,Menlo,'DejaVu Sans Mono',monospace}
+#doc code{background:#f4f4f4;padding:0 3px}
+#doc table{border-collapse:collapse}
+#doc td,#doc th{border:1px solid #999;padding:4px 8px;text-align:left;
+ vertical-align:top}
+</style>
+<div id=doc>Loading the document from the board...</div>
+<script>
+// Make text safe to put inside HTML: these three characters have
+// special meaning there, so each is swapped for its harmless name.
+function esc(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+
+// The marks inside a line of text: `code`, **bold**, *italic*
+// and [link text](address).
+function inline(s) {
+  // Splitting at every backquote gives pieces that are in turn
+  // ordinary text, code, ordinary text, code ... Code is left
+  // exactly as it is, so a * inside it stays a *.
+  return esc(s).split('`').map(function (t, i) {
+    if (i % 2) return '<code>' + t + '</code>';
+    return t.replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+            .replace(/\*([^*]+)\*/g, '<i>$1</i>')
+            .replace(/\[([^\]]+)\]\(([^)]+)\)/g, '<a href="$2">$1</a>');
+  }).join('');
+}
+
+// The name a heading can be jumped to by, made the same way as the
+// links in the document's contents list expect:
+// "4. Startup" becomes "4-startup".
+function slug(s) {
+  return s.toLowerCase().replace(/[^a-z0-9 -]/g, '').replace(/ /g, '-');
+}
+
+// Does this line start a list item?  "- text"  or  "1. text"
+var ITEM = /^(- |\d+\. )/;
+
+// Turn the whole Markdown text into HTML, working down the lines.
+// Each branch handles one kind of block and moves i past it.
+function render(md) {
+  var lines = md.split(/\r?\n/), out = [], i = 0, m;
+  while (i < lines.length) {
+    var l = lines[i];
+    if (l.startsWith('```')) {
+      // A diagram or code: everything up to the closing ``` is
+      // shown exactly as typed, in a fixed-width font
+      var code = [];
+      for (i++; i < lines.length && !lines[i].startsWith('```'); i++)
+        code.push(esc(lines[i]));
+      i++;
+      out.push('<pre>' + code.join('\n') + '</pre>');
+    } else if ((m = /^(#+) (.*)/.exec(l))) {
+      // A heading: the number of # marks is its level
+      var h = 'h' + m[1].length;
+      out.push('<' + h + ' id="' + slug(m[2]) + '">' + inline(m[2]) +
+               '</' + h + '>');
+      i++;
+    } else if (l.startsWith('|')) {
+      // A table: every line starting with | is one row. The first
+      // row is the heading, the second (|---|---|) is only a ruler.
+      var rows = [];
+      for (; i < lines.length && lines[i].startsWith('|'); i++)
+        rows.push(lines[i].trim());
+      out.push('<table>' + rows.map(function (r, n) {
+        if (n == 1) return '';
+        var cell = n ? 'td' : 'th';
+        // Drop the | at each end, then split at the ones between
+        return '<tr>' + r.replace(/^\||\|$/g, '').split('|').map(function (c) {
+          return '<' + cell + '>' + inline(c.trim()) + '</' + cell + '>';
+        }).join('') + '</tr>';
+      }).join('') + '</table>');
+    } else if (/^---+$/.test(l)) {
+      // A line across the page
+      out.push('<hr>');
+      i++;
+    } else if ((m = ITEM.exec(l))) {
+      // A list, up to the next blank line. A line that does not
+      // start a new item is the continuation of the one before.
+      var list = m[1] == '- ' ? 'ul' : 'ol', items = [];
+      for (; i < lines.length && lines[i].trim(); i++) {
+        if (ITEM.test(lines[i])) items.push(lines[i].replace(ITEM, ''));
+        else items[items.length - 1] += ' ' + lines[i].trim();
+      }
+      out.push('<' + list + '>' + items.map(function (t) {
+        return '<li>' + inline(t) + '</li>';
+      }).join('') + '</' + list + '>');
+    } else if (!l.trim()) {
+      // A blank line only separates blocks
+      i++;
+    } else {
+      // Anything else is a paragraph: join its lines into one
+      var p = [];
+      for (; i < lines.length && lines[i].trim() &&
+             !/^(#|\||```)/.test(lines[i]); i++)
+        p.push(lines[i].trim());
+      out.push('<p>' + inline(p.join(' ')) + '</p>');
+    }
+  }
+  return out.join('\n');
+}
+
+// Fetch the document and show it.
+//
+// The board hands the document out in parts, because its simple
+// web server sends each answer in one go and must keep answers
+// small. Each request names the byte to start from; the answer is
+// the next part. An empty answer means the end was reached.
+async function load() {
+  var box = document.getElementById('doc');
+  try {
+    var parts = [], total = 0;
+    for (;;) {
+      var answer = await fetch('/overview.md?' + total);
+      var part = new Uint8Array(await answer.arrayBuffer());
+      if (!part.length) break;
+      parts.push(part);
+      total += part.length;
+    }
+    // Join the parts as BYTES first. A part can end in the middle
+    // of a character that takes several bytes (the box-drawing
+    // lines in the diagrams do), so the text is only decoded once
+    // the bytes are all together.
+    var all = new Uint8Array(total), at = 0;
+    parts.forEach(function (p) { all.set(p, at); at += p.length; });
+    box.innerHTML = render(new TextDecoder('utf-8').decode(all));
+    // If the address names a section (#4-startup), go to it now
+    // that it exists
+    var target = document.getElementById(location.hash.slice(1));
+    if (target) target.scrollIntoView();
+  } catch (e) {
+    box.textContent = 'The document could not be loaded: ' + e;
+  }
+}
+load();
+</script>

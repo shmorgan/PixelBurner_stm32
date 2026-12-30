@@ -105,7 +105,7 @@ target_link_options(${PROJECT_NAME} PUBLIC
         --specs=nano.specs
         -T${CMAKE_CURRENT_BINARY_DIR}/STM32F767ZITX_FLASH.ld
         --specs=nosys.specs
-        -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/sACNTest.map
+        -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.map
         -static
     >
 
@@ -114,7 +114,7 @@ target_link_options(${PROJECT_NAME} PUBLIC
         --specs=nano.specs
         -T${CMAKE_CURRENT_BINARY_DIR}/STM32F767ZITX_FLASH.ld
         --specs=nosys.specs
-        -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/sACNTest.map
+        -Wl,-Map=${CMAKE_CURRENT_BINARY_DIR}/${PROJECT_NAME}.map
         -static
     >
 

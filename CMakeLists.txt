@@ -13,12 +13,12 @@ include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/target.cmake)
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/gcc-arm-none-eabi.cmake)
 
 # Project definition
-project(sACNTest)
+project(pixelburner)
 
 # Enable CMake support for ASM and C/CPP languages
 enable_language(C ASM)
 
-set(PROJECT_NAME sACNTest)
+set(PROJECT_NAME pixelburner)
 
 # Create an executable object type
 add_executable(${PROJECT_NAME})
@@ -36,11 +36,22 @@ target_sources(${PROJECT_NAME} PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/Src/sacn.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/Src/web.c"
   "${CMAKE_CURRENT_SOURCE_DIR}/Src/ntp.c"
+  "${CMAKE_CURRENT_SOURCE_DIR}/Src/dns.c"
 )
 
 # Add include directories
 target_include_directories(${PROJECT_NAME} PRIVATE
   # User defined include directories
+  # The project folder itself, so that the assembler finds the two
+  # files that Src/web.c copies into the program with ".incbin":
+  # doc/overview.md and Src/about.html (the web page's About tab).
+  "${CMAKE_CURRENT_SOURCE_DIR}"
+)
+
+# web.c contains those two files, so it has to be compiled again
+# whenever either of them is edited.
+set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/Src/web.c" PROPERTIES
+  OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/doc/overview.md;${CMAKE_CURRENT_SOURCE_DIR}/Src/about.html"
 )
 
 # Compiler options

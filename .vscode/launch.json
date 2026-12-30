@@ -16,6 +16,24 @@
                     "imageFileName": "${command:st-stm32-ide-debug-launch.get-projects-binary-from-context1}"
                 }
             ]
+        },
+        {
+            // The same, but without the stop at main(): the program
+            // is uploaded and starts running at once. An empty
+            // "runEntry" means "set no breakpoint at the start".
+            "type": "stlinkgdbtarget",
+            "request": "launch",
+            "name": "STM32Cube: Upload and run (no stop at main)",
+            "serverPort": "61300",
+            "origin": "snippet",
+            "cwd": "${workspaceFolder}",
+            "preBuild": "${command:st-stm32-ide-debug-launch.build}",
+            "runEntry": "",
+            "imagesAndSymbols": [
+                {
+                    "imageFileName": "${command:st-stm32-ide-debug-launch.get-projects-binary-from-context1}"
+                }
+            ]
         }
     ]
 }

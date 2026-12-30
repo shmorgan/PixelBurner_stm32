@@ -6,33 +6,43 @@
  * THE SOURCE FILES
  *   main.c   - this file: clocks, console, the Ethernet driver,
  *              the small network protocols and the main loop
- *   pixel.c  - driving the pixel strip (timer + DMA)
+ *   pixel.c  - driving the two pixel strips (timer + DMA)
  *   sacn.c   - understanding sACN lighting packets
  *   web.c    - the web pages: status and settings
- *   ntp.c    - the real-time clock, set from a time server
- *   config.c - the settings, stored in flash
+ *   ntp.c    - the real-time clock, time zones, and setting the
+ *              clock from a time server
+ *   dns.c    - names: looking up other computers (DNS) and
+ *              answering to our own name (mDNS)
+ *   config.c - the settings: stored in flash, applied on the fly
  *
  * HOW THE DATA FLOWS
  *
  *   sACN tool -> Ethernet cable -> PHY chip -> Ethernet MAC + its DMA
  *             -> frame buffers in RAM -> handle_frame() -> sacn.c
- *             -> pulse-width buffer -> DMA1 -> Timer 3 -> pin -> pixels
+ *             -> the picture (3 bytes per pixel) -> pulse-width buffer
+ *             -> DMA1 -> Timer 3 -> pin -> pixels      (once per strip)
  *
  * ORDER OF EVENTS
  *   1. Speed the chip up to 96 MHz.
  *   2. Start the 1 ms tick and the serial console.
- *   3. Load the settings from flash, start the pixel output.
+ *   3. Load the settings from flash, start the pixel outputs.
  *   4. Set up Ethernet and wait for a cable link.
  *   5. Get an IP address: from a DHCP server, or the static one.
  *   6. Loop forever: handle received frames, and once a second
- *      check the link, the DHCP and NTP timers and print status.
+ *      check the link, the DHCP, DNS and NTP timers and print
+ *      status.
+ *      When there is nothing to do, sleep until an interrupt.
  *
  * WHO DOES THE WORK
- *   Two DMA engines move the bulk data without the CPU: one
- *   stores arriving Ethernet frames, one feeds pulse widths to
- *   the pixel timer. One interrupt (SysTick) counts milliseconds.
- *   Everything else is this one loop, going round as fast as it
- *   can and never waiting for anything.
+ *   DMA engines move the bulk data without the CPU: one stores
+ *   arriving Ethernet frames, and one per strip feeds pulse widths
+ *   to the pixel timer. Three small interrupts help:
+ *     SysTick  - counts milliseconds
+ *     USART3   - sends console text from a buffer, one character
+ *                at a time, so printing never makes anyone wait
+ *     Ethernet - wakes the CPU when a frame has arrived
+ *   Everything else is this one loop. It never waits for anything:
+ *   it either has work to do or it sleeps.
  *
  * WORDS USED BELOW
  *   Register   : a fixed memory address that controls hardware.
@@ -54,6 +64,9 @@
 #include "sacn.h"
 #include "web.h"
 #include "ntp.h"
+#include "dns.h"
+// The program's version number, printed in the console banner
+#include "version.h"
 
 // ---------- Clocks and flash ----------
 // Clock control: turns oscillators and the PLL on and off
@@ -72,7 +85,7 @@
 #define SYSCFG_PMC     REG(0x40013804)
 
 // ---------- Console UART (USART3), SysTick, chip unique ID ----------
-// UART on/off and transmitter enable
+// UART on/off, transmitter enable, and its interrupt switches
 #define USART3_CR1     REG(0x40004800)
 // Baud rate divider
 #define USART3_BRR     REG(0x4000480C)
@@ -86,8 +99,15 @@
 #define SYST_RVR       REG(0xE000E014)
 // SysTick current count
 #define SYST_CVR       REG(0xE000E018)
-// Writing a key plus bit 2 here resets the whole chip
-#define SCB_AIRCR      REG(0xE000ED0C)
+// Interrupt enable switches for interrupt numbers 32 to 63.
+// Writing a 1 to bit (number - 32) lets that interrupt through
+// to the CPU; writing 0s changes nothing.
+#define NVIC_ISER1     REG(0xE000E104)
+// Interrupt numbers, from the chip's vector table
+#define IRQ_USART3     39
+#define IRQ_ETH        61
+// Debug control: what the debugger may do while the CPU sleeps
+#define DBGMCU_CR      REG(0xE0042004)
 // Factory-programmed 96-bit serial number, unique per chip
 #define UID_WORD(n)    REG(0x1FF0F420 + 4 * (n))
 
@@ -105,9 +125,22 @@
 #define ETH_DMARDLAR   REG(0x4002900C)  // first RX descriptor
 #define ETH_DMASR      REG(0x40029014)  // DMA status
 #define ETH_DMAOMR     REG(0x40029018)  // DMA operation mode
+#define ETH_DMAIER     REG(0x4002901C)  // DMA interrupt switches
+#define ETH_MACIMR     REG(0x4002803C)  // MAC interrupt masks
+#define ETH_MMCRIMR    REG(0x4002810C)  // receive counter int. masks
+#define ETH_MMCTIMR    REG(0x40028110)  // transmit counter int. masks
+// Two counters the Ethernet hardware keeps by itself, read for the
+// web page's Stats tab (see stats_tick() further down):
+// frames it had to drop because there was nowhere to put them...
+#define ETH_DMAMFBOCR  REG(0x40029020)
+// ...and frames that arrived damaged (wrong checksum, the "CRC")
+#define ETH_MMCRFCECR  REG(0x40028194)
 
-// 8 receive buffers, each big enough for a full Ethernet frame.
-#define RX_COUNT   8
+// 32 receive buffers, each big enough for a full Ethernet frame.
+// Two full outputs use 12 universes, and a sender puts all 12
+// packets on the wire back to back, so the ring must hold a whole
+// burst (and the next one) while the CPU is busy with other work.
+#define RX_COUNT   32
 #define RX_SIZE    1536
 
 // An RX descriptor tells the Ethernet DMA where to put a frame
@@ -136,13 +169,25 @@ uint8_t          tx_buf[1514] __attribute__((aligned(4)));
 // ---------- Program state ----------
 // The ones without "static" are shared with other files (net.h)
 static uint32_t link_up;         // 1 while the cable is linked
-uint32_t frame_count;            // all frames received
+// Counters for the web page's Stats tab: frames received, sent,
+// dropped ... (net.h explains each one)
+net_stats_t net_stats;
+// For the frames-per-second figure: net_stats.rx_frames as it was
+// one second ago
+static uint32_t rate_frames;
+// Where the hardware's CRC error counter stood when the counters
+// were last reset (see net_stats_reset)
+static uint32_t crc_base;
 uint8_t  my_mac[6];              // our hardware (MAC) address
 uint8_t  my_ip[4];               // 0.0.0.0 until we have an address
 uint8_t  net_mask[4];            // which addresses are local
 uint8_t  net_gateway[4];         // the router, for all the others
+uint8_t  net_dns[4];             // the DNS server that looks up names
 uint32_t uptime_sec;             // seconds since start
 uint16_t phy_status;             // negotiated speed and duplex
+// How many times the Ethernet interrupt has run. "volatile"
+// because an interrupt changes it behind the main program's back.
+volatile uint32_t rx_irq_count;
 
 // A copy of recent console messages, so the web page can show them
 #define LOG_SIZE 500
@@ -153,6 +198,32 @@ static uint8_t  log_enabled = 1; // off while printing status lines
 // Milliseconds since start. "volatile" because an interrupt
 // changes it behind the main program's back.
 static volatile uint32_t ms_ticks;
+
+/*
+ * THE CONSOLE'S WAITING ROOM (a "ring buffer")
+ *
+ * The serial port sends one character in about 87 microseconds,
+ * which is an age for a CPU. So put_char() does not send anything
+ * itself. It drops the character into this buffer and returns at
+ * once. The USART3 interrupt takes characters out, one each time
+ * the serial port is ready for the next.
+ *
+ *            con_tail                 con_head
+ *               v                        v
+ *     ... . . . H e l l o , _ w o r l d . . . ...
+ *               ^ the interrupt          ^ put_char() stores
+ *                 sends this one next      the next one here
+ *
+ * Both positions move to the right and wrap round to the start
+ * when they reach the end. Head == tail means "empty".
+ * Each position has exactly one writer (put_char moves the head,
+ * the interrupt moves the tail), so the two can never trip over
+ * each other.
+ */
+#define CON_SIZE 2048
+static char              con_buf[CON_SIZE];
+static volatile uint32_t con_head;
+static volatile uint32_t con_tail;
 
 /*
  * Pause by counting in a loop. Rough timing only.
@@ -167,7 +238,11 @@ void delay(uint32_t n)
 // ---------- Console ----------
 
 /*
- * Send one character to the console and wait for room first.
+ * Queue one character for the console. Never waits: the USART3
+ * interrupt below does the actual sending in the background.
+ *
+ * Only call this (and the print functions built on it) from the
+ * main program, never from inside an interrupt handler.
  *
  * Inputs : c - the character
  */
@@ -183,10 +258,46 @@ void put_char(char c)
         event_log[log_len++] = c;
         event_log[log_len] = 0;
     }
+    // Where the head will be after this character
+    uint32_t next = (con_head + 1) % CON_SIZE;
+    // Buffer full (the head would catch up with the tail)? Then
+    // the character is dropped. Losing a little text is better
+    // than stopping the pixels to wait for a serial port.
+    if (next == con_tail) return;
+    // Store the character first, and only then move the head: the
+    // interrupt must never see a head that points past real data
+    con_buf[con_head] = c;
+    con_head = next;
+    // TXEIE (bit 7): interrupt whenever the serial port has room
+    // for a character. If it is idle that is right now, so the
+    // handler runs at once and sends the first one.
+    USART3_CR1 |= 1u << 7;
+}
+
+/*
+ * INTERRUPT: the serial port is ready for another character.
+ *
+ * Runs once per character while there is text waiting. When the
+ * buffer is empty it switches its own interrupt off; put_char()
+ * switches it on again with the next character.
+ *
+ * The startup file's vector table already points at this name.
+ */
+void USART3_IRQHandler(void)
+{
     // TXE flag (bit 7) is 1 when the data register is empty
-    while (!(USART3_ISR & (1u << 7))) {}     // wait for space
-    // Writing the register starts sending the byte
-    USART3_TDR = (uint8_t)c;
+    if (!(USART3_ISR & (1u << 7))) return;
+    if (con_tail != con_head) {
+        // Writing the register starts sending the byte (and
+        // clears the TXE flag until that byte is on its way)
+        USART3_TDR = (uint8_t)con_buf[con_tail];
+        con_tail = (con_tail + 1) % CON_SIZE;
+    } else {
+        // Nothing left to send. The TXE flag stays 1 while the
+        // port is idle, so the interrupt must be turned off or it
+        // would run again and again forever.
+        USART3_CR1 &= ~(1u << 7);
+    }
 }
 
 /*
@@ -268,19 +379,6 @@ static void clock_init(void)
 }
 
 /*
- * Restart the chip, exactly like pressing the RESET button.
- * Used after new settings are saved, so they take effect.
- */
-void system_reset(void)
-{
-    // 0x05FA is a key that must accompany any write here.
-    // Bit 2 (SYSRESETREQ) asks for a full system reset.
-    SCB_AIRCR = 0x05FA0004;
-    // The reset takes a few clock cycles to arrive
-    for (;;) {}
-}
-
-/*
  * Connect a GPIO pin to a peripheral ("alternate function").
  *
  * Inputs : port - GPIO base address
@@ -312,12 +410,15 @@ static void uart_init(void)
     pin_af(GPIOD, 8, 7);                     // PD8 = USART3_TX
     USART3_BRR = 417;                        // 48 MHz / 115200
     USART3_CR1 = (1u << 3) | 1u;             // transmit on, enable
+    // Let the USART3 interrupt through to the CPU. It stays quiet
+    // until put_char() sets TXEIE for the first character.
+    NVIC_ISER1 = 1u << (IRQ_USART3 - 32);
 }
 
 // ---------- Time ----------
 
 /*
- * THE ONE INTERRUPT IN THIS PROGRAM
+ * INTERRUPT: one millisecond has passed.
  *
  * SysTick is a small timer inside the CPU. It counts down from
  * 95999 to 0 (1 ms at 96 MHz) and starts again. Each time it
@@ -443,6 +544,22 @@ static void eth_init(void)
     // Accept all multicast: sACN and mDNS both arrive that way
     ETH_MACFFR = 1u << 4;
 
+    // ----- Interrupts: we want exactly one, "a frame arrived" -----
+    // The MAC can also interrupt for things we never use, and a
+    // handler that does not deal with them would be called over
+    // and over. So first mask those (a 1 bit = "keep quiet"):
+    // the time-stamp (bit 9) and wake-up packet (bit 3) events...
+    ETH_MACIMR = (1u << 9) | (1u << 3);
+    // ...and the statistics counters, which would otherwise
+    // interrupt when one of them is half full, weeks from now
+    ETH_MMCRIMR = (1u << 17) | (1u << 6) | (1u << 5);
+    ETH_MMCTIMR = (1u << 21) | (1u << 15) | (1u << 14);
+    // RIE (bit 6) = interrupt when a frame has been received.
+    // NISE (bit 16) = the master switch for that group.
+    ETH_DMAIER = (1u << 16) | (1u << 6);
+    // Let the Ethernet interrupt through to the CPU
+    NVIC_ISER1 = 1u << (IRQ_ETH - 32);
+
     // Set up each receive descriptor and link them in a circle
     for (int i = 0; i < RX_COUNT; i++) {
         rx_desc[i].control = (1u << 14) | RX_SIZE;  // chained
@@ -464,6 +581,31 @@ static void eth_init(void)
     ETH_DMARDLAR = (uint32_t)rx_desc;
     // ...and where the transmit descriptor is
     ETH_DMATDLAR = (uint32_t)&tx_desc;
+}
+
+/*
+ * INTERRUPT: the Ethernet DMA has stored a frame in the ring.
+ *
+ * The frame is NOT handled here. Handling it means building and
+ * sending answers in tx_buf, which the main loop may be in the
+ * middle of using; doing that from an interrupt would need locks
+ * everywhere. Instead this handler's whole job is to WAKE the
+ * CPU: the main loop sleeps when it has nothing to do, any
+ * interrupt ends the sleep, and the loop then finds the frame by
+ * looking at the ring exactly as before.
+ *
+ * The startup file's vector table already points at this name.
+ */
+void ETH_IRQHandler(void)
+{
+    // Say "seen it", or the interrupt would run again at once.
+    // Status bits are cleared by writing 1 to them: RS (bit 6) =
+    // frame received, NIS (bit 16) = the summary bit above it.
+    ETH_DMASR = (1u << 16) | (1u << 6);
+    // Counted for the web page. Several frames arriving close
+    // together can share one interrupt, so this is usually a
+    // little lower than the frame count.
+    rx_irq_count++;
 }
 
 /*
@@ -505,6 +647,59 @@ void eth_send(uint32_t len)
     uint32_t tries = 1000000;
     // The DMA clears OWN when the frame has gone
     while ((tx_desc.status & (1u << 31)) && --tries) {}
+    // Counted for the Stats tab. "tries" only reaches 0 if the
+    // hardware never took the frame (no link, for example).
+    net_stats.tx_frames++;
+    if (!tries) net_stats.tx_failed++;
+}
+
+// ---------- Counters for the Stats tab ----------
+
+/*
+ * Once a second: work out how many frames arrived in that second,
+ * and collect the two counts the Ethernet hardware keeps itself.
+ */
+static void stats_tick(void)
+{
+    // Frames per second = how far the counter moved in one second
+    net_stats.rx_rate = net_stats.rx_frames - rate_frames;
+    rate_frames = net_stats.rx_frames;
+
+    // DROPPED FRAMES. When a frame arrives and the hardware has
+    // nowhere to put it, the frame is gone, and the program never
+    // sees it. But the hardware counts those, in one register:
+    //   bits 15-0  : dropped because all the receive buffers in
+    //                our ring were full (the program was too slow
+    //                to empty them)
+    //   bits 27-17 : dropped still earlier, because the MAC's own
+    //                small buffer overflowed
+    // Reading the register sets it back to 0, so each reading is
+    // "the drops since last time", which we add to our totals.
+    uint32_t dropped = ETH_DMAMFBOCR;
+    net_stats.rx_missed   += dropped & 0xFFFF;
+    net_stats.rx_overflow += (dropped >> 17) & 0x7FF;
+
+    // DAMAGED FRAMES. Every frame ends in a checksum (the CRC).
+    // The MAC checks it and throws away frames that fail, again
+    // without telling the program, and counts them in a register
+    // that just keeps counting up. We show how far it has moved
+    // since the counters were last reset.
+    net_stats.rx_crc = ETH_MMCRFCECR - crc_base;
+}
+
+/*
+ * Set the network counters back to 0 (the Stats tab's "reset").
+ */
+void net_stats_reset(void)
+{
+    memset(&net_stats, 0, sizeof net_stats);
+    rx_irq_count = 0;
+    rate_frames = 0;
+    // The hardware's CRC counter carries on from where it is, so
+    // remember that value: only what comes after it is shown
+    crc_base = ETH_MMCRFCECR;
+    // Reading this one clears it. What it held is thrown away.
+    (void)ETH_DMAMFBOCR;
 }
 
 // ==================== NETWORK ====================
@@ -632,9 +827,11 @@ void udp_send(const uint8_t *dst_mac, const uint8_t *dst_ip,
  * "who has IP x?" and the owner replies with its MAC address.
  *
  * Nearly everything this board sends is an answer, which simply
- * goes back to the MAC address the question came from. Only NTP
- * starts a conversation itself, so one remembered answer is all
- * the "ARP table" we need.
+ * goes back to the MAC address the question came from. Only the
+ * name lookup (DNS) and the time request (NTP) start a
+ * conversation themselves, one after the other and never at the
+ * same moment, so one remembered answer is all the "ARP table" we
+ * need.
  */
 // The IP we asked about, and the MAC address that answered
 static uint8_t  arp_ip[4], arp_mac[6];
@@ -765,23 +962,28 @@ static void handle_ping(const uint8_t *f, uint32_t len)
 
 // ---------- IGMP: tell switches which multicast we want ----------
 
-// The multicast address every mDNS device listens on
-static const uint8_t mdns_ip[4]  = {224, 0, 0, 251};
-// ...and the matching multicast MAC address
-static const uint8_t mdns_mac[6] = {0x01, 0x00, 0x5E, 0x00, 0x00, 0xFB};
+// The two IGMP messages we send
+#define IGMP_JOIN   0x16     // "membership report": I want this group
+#define IGMP_LEAVE  0x17     // "leave group": I no longer want it
 
 /*
  * Tell the network we want to receive a multicast group, so that
- * managed switches forward it to our port.
+ * managed switches forward it to our port, or that we have
+ * stopped wanting it.
  *
- * Inputs : group - the group's IP address, such as 239.255.0.1
+ * Inputs : group - the group's IP address, such as 239.255.0.10
+ *          type  - IGMP_JOIN or IGMP_LEAVE
  */
-static void send_igmp(const uint8_t *group)
+static void send_igmp(const uint8_t *group, uint8_t type)
 {
+    // A join is sent to the group itself. A leave is sent to
+    // 224.0.0.2, the address every multicast router listens on.
+    static const uint8_t all_routers[4] = {224, 0, 0, 2};
+    const uint8_t *to = (type == IGMP_LEAVE) ? all_routers : group;
     // Every multicast IP has a matching multicast MAC address:
     // 01:00:5E followed by the low 23 bits of the IP address
-    const uint8_t mac[6] = {0x01, 0x00, 0x5E, group[1] & 0x7F,
-                            group[2], group[3]};
+    const uint8_t mac[6] = {0x01, 0x00, 0x5E, to[1] & 0x7F,
+                            to[2], to[3]};
     // Start with a blank minimum-size frame
     memset(tx_buf, 0, 60);
     // Ethernet header, type IPv4
@@ -795,13 +997,13 @@ static void send_igmp(const uint8_t *group)
     ip[9] = 2;                       // protocol IGMP
     // From us
     memcpy(ip + 12, my_ip, 4);
-    // To the group
-    memcpy(ip + 16, group, 4);
+    // To the group (or to the routers, for a leave)
+    memcpy(ip + 16, to, 4);
     ip[20] = 0x94; ip[21] = 0x04;    // router alert
     // IP checksum
     put16(ip + 10, checksum(ip, 24));
-    ip[24] = 0x16;                   // IGMPv2 report
-    // The group we are joining
+    ip[24] = type;                   // IGMPv2 report or leave
+    // The group we are joining or leaving
     memcpy(ip + 28, group, 4);
     // IGMP checksum
     put16(ip + 26, checksum(ip + 24, 8));
@@ -809,190 +1011,58 @@ static void send_igmp(const uint8_t *group)
 }
 
 /*
- * Join both groups we listen to: sACN for our universe, and mDNS.
- * Repeated every 30 seconds so switches don't forget us.
+ * Join or leave the multicast group of every universe that a set
+ * of settings uses. Each universe has its own group, so two full
+ * outputs mean 12 short frames.
+ *
+ * Inputs : c    - the settings whose universes are meant
+ *          type - IGMP_JOIN or IGMP_LEAVE
+ */
+static void sacn_groups(const config_t *c, uint8_t type)
+{
+    uint8_t group[4];
+    for (int n = 0; n < NUM_OUTPUTS; n++) {
+        // The first universe of this output, and how many follow
+        uint32_t first = c->out[n].universe;
+        uint32_t count = config_universes(&c->out[n]);
+        for (uint32_t u = first; u < first + count; u++) {
+            // 239.255.x.x for this universe (sacn.c knows the details)
+            sacn_group(u, group);
+            send_igmp(group, type);
+        }
+    }
+}
+
+/*
+ * Join the multicast group of one more universe. sacn.c calls this
+ * when the lighting data names a "sync universe" (see sacn.c), so
+ * that the sync packets sent to that universe reach us too.
+ *
+ * Inputs : universe - 1 to 63999
+ */
+void net_join_universe(uint32_t universe)
+{
+    uint8_t group[4];
+    // Nothing can be sent without an address of our own
+    if (!my_ip[0]) return;
+    sacn_group(universe, group);
+    send_igmp(group, IGMP_JOIN);
+}
+
+/*
+ * Join every group we listen to: sACN for all our universes, any
+ * sync universes in use, and mDNS. Repeated every 30 seconds so
+ * switches don't forget us.
  */
 static void join_groups(void)
 {
-    uint8_t group[4];
-    // 239.255.x.x for our universe (sacn.c knows the details)
-    sacn_group(group);
-    send_igmp(group);
-    send_igmp(mdns_ip);
-}
-
-// ---------- mDNS: answering to the name "pixelburner.local" ----------
-
-/*
- * Names ending in ".local" are not looked up at a DNS server.
- * Instead the computer asks the whole local network at once, by
- * sending a DNS question to the multicast address 224.0.0.251,
- * UDP port 5353. Whichever device owns the name answers, the
- * same way: to everyone. That is "multicast DNS", or mDNS
- * (Apple calls it Bonjour). It works with no setup at all.
- *
- * A DNS MESSAGE
- *   0  ID            2  flags (bit 15: 0 = question, 1 = answer)
- *   4  questions     6  answers      8, 10  two more counts
- *   12 the questions, then the answers
- *
- * Names are stored as labels, each with its length in front and
- * a 0 to finish:  11 "pixelburner"  5 "local"  0
- * To save space a name may instead end with a 2-byte "pointer"
- * (top two bits set) meaning "continued at this offset".
- *
- * Simplification: a full mDNS device first checks that nobody
- * else on the network is using its name. We just assume it is
- * ours, so two pixelburners on one network would both answer.
- */
-
-/*
- * Write our name in DNS label form.
- *
- * Inputs : out - where to write (needs room for the name + 8)
- * Returns: the number of bytes written
- */
-static uint32_t mdns_name(uint8_t *out)
-{
-    // "sizeof" a text constant counts its final 0, hence the - 1
-    uint32_t n = sizeof HOST_NAME - 1;
-    // Length, then the letters of the first label
-    out[0] = n;
-    memcpy(out + 1, HOST_NAME, n);
-    // Then 5 "local" 0. \005 is the length byte, and the text's
-    // own final 0 is the end-of-name marker: 7 bytes in all.
-    memcpy(out + 1 + n, "\005local", 7);
-    return n + 8;
-}
-
-/*
- * Compare a name inside a DNS message with ours.
- *
- * Inputs : m, len - the DNS message
- *          pos    - where in it the name starts
- *          want   - our name in label form (from mdns_name)
- * Returns: 1 if they are the same name
- */
-static int mdns_same_name(const uint8_t *m, uint32_t len, uint32_t pos,
-                          const uint8_t *want)
-{
-    // Pointers can chain; stop a hostile packet looping forever
-    int hops = 0;
-    for (;;) {
-        if (pos >= len) return 0;
-        // The length of the next label
-        uint32_t c = m[pos];
-        if (c >= 0xC0) {
-            // A pointer: carry on reading from another offset
-            if (pos + 1 >= len || ++hops > 4) return 0;
-            pos = ((c & 0x3F) << 8) | m[pos + 1];
-            continue;
-        }
-        // Label lengths must agree (this also matches the final 0)
-        if (c != *want) return 0;
-        // Both names ended together: they are the same
-        if (c == 0) return 1;
-        if (pos + 1 + c > len) return 0;
-        // Compare the letters. DNS names ignore upper/lower case.
-        for (uint32_t i = 1; i <= c; i++) {
-            uint8_t ch = m[pos + i];
-            if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-            if (ch != want[i]) return 0;
-        }
-        // On to the next label in both names
-        pos  += 1 + c;
-        want += 1 + c;
-    }
-}
-
-/*
- * Send "pixelburner.local is at <our IP>" to everyone listening.
- * Used as the answer to a question, and once unasked when we get
- * our address so that computers learn it straight away.
- */
-static void mdns_send(void)
-{
-    // The DNS message starts after the Ethernet/IP/UDP headers
-    uint8_t *m = tx_buf + 42;
-    // 12-byte header: ID 0, no questions...
-    memset(m, 0, 12);
-    // ...flags 0x8400 = "this is an answer, and I own the name"
-    m[2] = 0x84;
-    // ...and two answer records
-    m[7] = 2;
-
-    // ----- record 1: the address ("A" record) -----
-    uint8_t *p = m + 12;
-    p += mdns_name(p);
-    put16(p, 1);                 // type 1 = A, an IPv4 address
-    // Class 1 = Internet. The top bit says "replace anything you
-    // had stored for this name".
-    put16(p + 2, 0x8001);
-    put32(p + 4, 120);           // may be remembered for 120 s
-    put16(p + 8, 4);             // 4 bytes of data follow
-    memcpy(p + 10, my_ip, 4);
-    p += 14;
-
-    // ----- record 2: "there is nothing else" (NSEC record) -----
-    // Computers also ask for our IPv6 address. Without this they
-    // would wait around for an answer that never comes. This
-    // record lists the types that exist for the name: only A.
-    *p++ = 0xC0; *p++ = 12;      // name: pointer to offset 12
-    put16(p, 47);                // type 47 = NSEC
-    put16(p + 2, 0x8001);
-    put32(p + 4, 120);
-    put16(p + 8, 5);             // 5 bytes of data follow
-    p[10] = 0xC0; p[11] = 12;    // "next name": ourselves again
-    p[12] = 0;                   // types 0-255 are described...
-    p[13] = 1;                   // ...by 1 byte of bits:
-    p[14] = 0x40;                // bit for type 1 (A) is set
-    p += 15;
-
-    // mDNS packets go from port 5353 to port 5353, with TTL 255
-    udp_send(mdns_mac, mdns_ip, 5353, 5353, p - m, 255);
-}
-
-/*
- * Handle a packet that arrived on the mDNS port: if it asks for
- * our name, answer.
- *
- * Inputs : m - the DNS message
- *          len - its length
- */
-static void handle_mdns(const uint8_t *m, uint32_t len)
-{
-    if (!my_ip[0] || len < 12) return;
-    // Top flag bit set = someone else's answer, not a question
-    if (m[2] & 0x80) return;
-
-    // Our name in label form, to compare against
-    uint8_t want[sizeof HOST_NAME + 8];
-    mdns_name(want);
-
-    // One packet can hold several questions. Look at each one.
-    uint32_t questions = be16(m + 4), pos = 12, ours = 0;
-    // No honest packet has more than a handful
-    if (questions > 16) questions = 16;
-    while (questions-- && pos < len) {
-        int same = mdns_same_name(m, len, pos, want);
-        // Step over the name: labels until a 0 or a pointer
-        while (pos < len) {
-            uint32_t c = m[pos];
-            if (c >= 0xC0) { pos += 2; break; }
-            pos += 1 + c;
-            if (!c) break;
-        }
-        // After the name: 2 bytes type, 2 bytes class
-        if (pos + 4 > len) break;
-        uint32_t type = be16(m + pos);
-        // The top bit of the class is a flag, not part of it
-        uint32_t class = be16(m + pos + 2) & 0x7FFF;
-        pos += 4;
-        // Type 1 = IPv4 address, 28 = IPv6 address, 255 = anything
-        if (same && class == 1 && (type == 1 || type == 28 || type == 255))
-            ours = 1;
-    }
-    if (ours) mdns_send();
+    sacn_groups(&cfg, IGMP_JOIN);
+    // The sync universes are not in the settings: the sender names
+    // them in its data, and sacn.c remembers them (0 = none)
+    for (int n = 0; n < NUM_OUTPUTS; n++)
+        if (sacn_sync_universe[n]) net_join_universe(sacn_sync_universe[n]);
+    // mdns_ip is the group all mDNS devices listen on (see dns.c)
+    send_igmp(mdns_ip, IGMP_JOIN);
 }
 
 // ---------- Getting an address ----------
@@ -1003,12 +1073,12 @@ static void handle_mdns(const uint8_t *m, uint32_t len)
  */
 static void address_ready(void)
 {
-    print("Web page: http://"); print_ip(my_ip);
-    print("  or  http://" HOST_NAME ".local\r\n");
+    print("Web page: http://"); print_ip(my_ip); print("\r\n");
     // Ask switches to send us sACN and mDNS multicast
     join_groups();
-    // Tell everyone our name and address without being asked
-    mdns_send();
+    // Check that our name is free, then announce it. This takes
+    // about a second; dns.c prints the name once it is ours.
+    mdns_start();
     // Now that the network works, fetch the time
     ntp_restart();
 }
@@ -1021,6 +1091,8 @@ static void static_start(void)
     memcpy(my_ip, cfg.ip, 4);
     memcpy(net_mask, cfg.mask, 4);
     memcpy(net_gateway, cfg.gateway, 4);
+    // With no DHCP server to tell us, the DNS server is a setting too
+    memcpy(net_dns, cfg.dns, 4);
     print("Static IP address "); print_ip(my_ip); print("\r\n");
     address_ready();
 }
@@ -1080,12 +1152,16 @@ static void dhcp_send(void)
         // Option 54: server identifier
         *o++ = 54; *o++ = 4; memcpy(o, server_id, 4); o += 4;
     }
-    // Option 12: host name, the name your router will show
-    *o++ = 12; *o++ = sizeof HOST_NAME - 1;
-    memcpy(o, HOST_NAME, sizeof HOST_NAME - 1);
-    o += sizeof HOST_NAME - 1;
-    // Option 55: please send netmask, router and lease time
-    *o++ = 55; *o++ = 3; *o++ = 1; *o++ = 3; *o++ = 51;
+    // Option 12: host name, the name your router will show.
+    // host_name is the name in use right now (see dns.c): it may
+    // have a number on the end if another board had the name first.
+    uint32_t name_len = strlen(host_name);
+    *o++ = 12; *o++ = name_len;
+    memcpy(o, host_name, name_len);
+    o += name_len;
+    // Option 55: please send netmask (1), router (3), DNS server
+    // (6) and lease time (51)
+    *o++ = 55; *o++ = 4; *o++ = 1; *o++ = 3; *o++ = 6; *o++ = 51;
     // End of options
     *o++ = 255;
 
@@ -1122,7 +1198,7 @@ static void dhcp_start(void)
     memset(my_ip, 0, 4);
     dhcp_state = DHCP_DISCOVERING;
     // A reasonably unique transaction ID
-    dhcp_xid = UID_WORD(0) ^ (frame_count << 8) ^ 0x5AC17E00;
+    dhcp_xid = UID_WORD(0) ^ (net_stats.rx_frames << 8) ^ 0x5AC17E00;
     print("DHCP: asking for an address...\r\n");
     dhcp_send();
 }
@@ -1146,6 +1222,8 @@ static void handle_dhcp(const uint8_t *d, uint32_t len, uint32_t now_sec)
     uint8_t sid[4] = {0};
     // Used if the server does not say: a common home network
     uint8_t mask[4] = {255, 255, 255, 0}, router[4] = {0};
+    // No DNS server unless the DHCP server names one
+    uint8_t dns[4] = {0};
     while (i < len && d[i] != 255) {         // walk the options
         // Code 0 is padding with no length
         if (d[i] == 0) { i++; continue; }
@@ -1164,6 +1242,8 @@ static void handle_dhcp(const uint8_t *d, uint32_t len, uint32_t now_sec)
         if (d[i] == 1 && d[i + 1] == 4) memcpy(mask, v, 4);
         // 3: routers (there may be several; we take the first)
         if (d[i] == 3 && d[i + 1] >= 4) memcpy(router, v, 4);
+        // 6: DNS servers (again we take the first)
+        if (d[i] == 6 && d[i + 1] >= 4) memcpy(dns, v, 4);
         // Jump over code, length and value
         i += 2 + d[i + 1];
     }
@@ -1184,6 +1264,8 @@ static void handle_dhcp(const uint8_t *d, uint32_t len, uint32_t now_sec)
         // Needed to reach devices beyond our own network (NTP)
         memcpy(net_mask, mask, 4);
         memcpy(net_gateway, router, 4);
+        // Needed to look up names (the time servers)
+        memcpy(net_dns, dns, 4);
         lease_sec = lease;
         // Note when, so we know when to renew
         bound_sec = now_sec;
@@ -1198,6 +1280,51 @@ static void handle_dhcp(const uint8_t *d, uint32_t len, uint32_t now_sec)
     }
 }
 
+// ---------- New settings ----------
+
+/*
+ * The network's share of applying new settings without a restart
+ * (see config_apply() in config.c). cfg already holds the new
+ * settings; "old" is what was in use until a moment ago.
+ *
+ *   universes changed -> leave the old multicast groups, join
+ *                        the new ones
+ *   address changed   -> start again with DHCP, or take the new
+ *                        static address at once
+ *
+ * Inputs : old - the settings before the change
+ */
+void net_apply(const config_t *old)
+{
+    // ----- which universes we listen to -----
+    // A different pixel count can change it too: a longer strip
+    // may need more universes.
+    int groups_changed = 0;
+    for (int n = 0; n < NUM_OUTPUTS; n++)
+        if (old->out[n].universe != cfg.out[n].universe ||
+            config_universes(&old->out[n]) != config_universes(&cfg.out[n]))
+            groups_changed = 1;
+    // Only possible while we have an address to send from. (If
+    // not, address_ready() joins the right groups later anyway.)
+    if (groups_changed && my_ip[0]) {
+        // Leaving first matters: a universe that is in both the
+        // old and the new list is then joined again straight after
+        sacn_groups(old, IGMP_LEAVE);
+        join_groups();
+    }
+
+    // ----- how we get our address -----
+    // With the cable out there is nothing to do: the main loop
+    // reads the settings when the link comes up.
+    if (link_up && config_net_changed(old, &cfg)) {
+        print("Network settings changed\r\n");
+        // The MAC address we learned may belong to another network
+        arp_known = 0;
+        if (cfg.use_dhcp) dhcp_start();
+        else              static_start();
+    }
+}
+
 // ---------- Sorting received frames ----------
 
 /*
@@ -1206,28 +1333,30 @@ static void handle_dhcp(const uint8_t *d, uint32_t len, uint32_t now_sec)
  * Inputs : f - the frame
  *          len - its length
  *          now_sec - current time in seconds
+ * Returns: what kind of frame it was (KIND_... from net.h), so
+ *          that the main loop can count it for the Stats tab
  */
-static void handle_frame(const uint8_t *f, uint32_t len, uint32_t now_sec)
+static int handle_frame(const uint8_t *f, uint32_t len, uint32_t now_sec)
 {
     // Too small to be anything we care about
-    if (len < 42) return;
+    if (len < 42) return KIND_OTHER;
     // ARP
-    if (be16(f + 12) == 0x0806) { handle_arp(f, len); return; }
+    if (be16(f + 12) == 0x0806) { handle_arp(f, len); return KIND_ARP; }
     // Everything else must be IPv4
-    if (be16(f + 12) != 0x0800) return;
+    if (be16(f + 12) != 0x0800) return KIND_OTHER;
     // Ping
-    if (f[23] == 1) { handle_ping(f, len); return; }
+    if (f[23] == 1) { handle_ping(f, len); return KIND_PING; }
     // TCP: the web pages
-    if (f[23] == 6) { web_handle_tcp(f, len); return; }
+    if (f[23] == 6) { web_handle_tcp(f, len); return KIND_WEB; }
     // All that is left is UDP
-    if (f[23] != 17) return;
+    if (f[23] != 17) return KIND_OTHER;
 
     // The IP header length varies; find where UDP starts
     uint32_t udp = 14 + (f[14] & 0x0F) * 4;
-    if (udp + 8 > len) return;
+    if (udp + 8 > len) return KIND_OTHER;
     // The UDP header says how long header + data are
     uint32_t ulen = be16(f + udp + 4);
-    if (ulen < 8 || udp + ulen > len) return;
+    if (ulen < 8 || udp + ulen > len) return KIND_OTHER;
     // d = the data inside the UDP packet, dlen = its length
     const uint8_t *d = f + udp + 8;
     uint32_t dlen = ulen - 8;
@@ -1237,18 +1366,23 @@ static void handle_frame(const uint8_t *f, uint32_t len, uint32_t now_sec)
     case 68:                             // DHCP reply
         // Ignored when the user chose a static address
         if (cfg.use_dhcp) handle_dhcp(d, dlen, now_sec);
-        break;
-    case 5353:                           // mDNS question
-        handle_mdns(d, dlen);
-        break;
-    case 123:                            // NTP answer
+        return KIND_DHCP;
+    case 5353:                           // mDNS: our own name
         // Bytes 26-29 of the frame are the sender's IP address
+        mdns_handle(f + 26, d, dlen);
+        return KIND_MDNS;
+    case DNS_LOCAL_PORT:                 // answer to our DNS question
+        dns_handle(f + 26, be16(f + udp), d, dlen);
+        return KIND_DNS;
+    case 123:                            // NTP answer
         ntp_handle(f + 26, be16(f + udp), d, dlen);
-        break;
-    case 5568:                           // sACN lighting data
+        return KIND_NTP;
+    case 5568:                           // sACN lighting data or sync
         sacn_handle(f, len);
-        break;
+        return KIND_SACN;
     }
+    // A UDP port nobody here listens on
+    return KIND_OTHER;
 }
 
 // ==================== MAIN ====================
@@ -1272,9 +1406,14 @@ int main(void)
     // Console first, so we can print messages
     uart_init();
     debug_pin_init();                        // PF13 for the analyzer
+    // The main loop sleeps when idle (see the end of the loop).
+    // Normally a sleeping CPU also cuts the debugger off. Bit 0
+    // (DBG_SLEEP) keeps the debugger connected during sleep, at
+    // the cost of a little of the power that sleeping saves.
+    DBGMCU_CR |= 1u;
 
-    // Banner on the console
-    print("\r\n=== " HOST_NAME " sACN pixel node ===\r\n");
+    // Banner on the console, with the version from version.h
+    print("\r\n=== " HOST_NAME " " VERSION ", sACN pixel node ===\r\n");
 
     // Blue button held during reset: forget the stored settings
     if (user_button()) {
@@ -1284,10 +1423,17 @@ int main(void)
     // Settings from flash (or defaults). Everything after this
     // point may depend on them.
     config_load();
-    print("Pixels: "); print_num(cfg.num_pixels);
-    print(" on pin "); print(pixel_pin_name(cfg.pin)); print("\r\n");
+    // One line per output: pixel count, universes and pin
+    for (int n = 0; n < NUM_OUTPUTS; n++) {
+        const output_cfg_t *o = &cfg.out[n];
+        print("Output "); print_num(n + 1);
+        print(": "); print_num(o->num_pixels);
+        print(" pixels, universes "); print_num(o->universe);
+        print(" to "); print_num(o->universe + config_universes(o) - 1);
+        print(", pin "); print(pixel_pin_name(o->pin)); print("\r\n");
+    }
 
-    // Timer and DMA for the strip, on the configured pin
+    // Timer and DMA for the strips, on the configured pins
     pixel_init();
     pixel_status(32, 24, 0);                 // yellow: starting up
     // Start the clock crystal (it needs a moment to get going)
@@ -1302,12 +1448,20 @@ int main(void)
     int i = 0;
     // Seconds counter and time of the last tick
     uint32_t sec = 0, last_ms = 0;
+    // When the pass of the loop before this one began
+    uint32_t pass_ms = millis();
     // Main loop: runs forever
     for (;;) {
         // ----- once a second: link, address timers, status -----
         // "sec" counts seconds since start. Link state is compared
         // with last time to spot a cable being plugged or pulled.
         uint32_t ms = millis();
+        // For the Stats tab: the longest any pass has taken. The
+        // loop sleeps at most until the next 1 ms tick, so this
+        // stays at 0 or 1 unless some job held the loop up.
+        if (ms - pass_ms > net_stats.loop_max_ms)
+            net_stats.loop_max_ms = ms - pass_ms;
+        pass_ms = ms;
         // True once every 1000 ms
         if (ms - last_ms >= 1000) {
             last_ms = ms;
@@ -1355,23 +1509,30 @@ int main(void)
                 // Refresh the multicast memberships every 30 s
                 if (my_ip[0] && sec % 30 == 0) join_groups();
             }
+            // A name lookup still waiting for its answer: ask again
+            dns_tick();
             // Start the clock crystal, and ask for the time when
             // it is due (does nothing while we have no address)
             ntp_tick(sec);
+            // Frames per second, and the hardware's own counters
+            stats_tick();
 
             // Status line every 2 seconds.
             if (my_ip[0] && sec % 2 == 0) {
                 log_enabled = 0;             // keep these off the web log
                 print("IP "); print_ip(my_ip);
-                print("  frames="); print_num(frame_count);
-                print("  sACN="); print_num(sacn_count);
-                print("  fps=");             // pixel updates per second
-                print_num(sacn_fps);
-                print("  ch1-9:");
-                // Print the first 9 channel values
+                print("  frames="); print_num(net_stats.rx_frames);
+                // Per output: packets used, strip refreshes per second
+                for (int n = 0; n < NUM_OUTPUTS; n++) {
+                    print("  out"); print_num(n + 1);
+                    print(": sACN="); print_num(sacn_count[n]);
+                    print(" fps="); print_num(pixel_fps[n]);
+                }
+                print("  out1 ch1-9:");
+                // The first 9 levels of output 1 (its first 3 pixels)
                 for (int n = 0; n < 9; n++) {
                     put_char(' ');
-                    print_num(sacn_channels[n]);
+                    print_num(pixel_levels[0][n]);
                 }
                 print("\r\n");
                 log_enabled = 1;
@@ -1381,39 +1542,66 @@ int main(void)
         // ----- background jobs: each checks the time and returns -----
         // Advance the yellow / green / black sequence if due
         pixel_startup_task(my_ip, ms);
-        // sACN data-loss timeout and updates-per-second
+        // sACN data-loss and sync timeouts of each output
         sacn_task(ms);
-        // Notice a finished pixel transfer, start the next one
+        // Checking that our network name is free (see dns.c)
+        mdns_task(ms);
+        // Notice finished pixel transfers, start the next ones
         pixel_task();
 
         // ----- received frames -----
         // Look at the next descriptor in the ring. While the DMA
-        // still owns it, nothing has arrived, so loop again.
+        // still owns it (bit 31), nothing has arrived.
         rx_desc_t *d = &rx_desc[i];
-        // Nothing to do if no link or no new frame
-        if (!link_up || (d->status & (1u << 31))) continue;
+        // One frame per pass, so the jobs above are never kept
+        // waiting behind a long queue of frames
+        if (link_up && !(d->status & (1u << 31))) {
+            // Read the result: status flags and frame length.
+            uint32_t st  = d->status;
+            // Frame length is in bits 16-29
+            uint32_t len = (st >> 16) & 0x3FFF;
+            // Count every frame
+            net_stats.rx_frames++;
 
-        // Read the result: status flags and frame length.
-        uint32_t st  = d->status;
-        // Frame length is in bits 16-29
-        uint32_t len = (st >> 16) & 0x3FFF;
-        // Count every frame
-        frame_count++;
+            // Whole frame in one buffer (bits 9, 8), no error (15)
+            if ((st & 0x8300) == 0x0300)
+                // Hand the good frame to the dispatcher, and count
+                // it under the kind the dispatcher says it was
+                net_stats.kind[handle_frame(rx_buf[i], len, sec)]++;
+            else
+                // Damaged, or too long for one buffer: not looked at
+                net_stats.rx_bad++;
 
-        // Whole frame in one buffer (bits 9, 8), no error (15)
-        if ((st & 0x8300) == 0x0300)
-            // Hand the good frame to the dispatcher
-            handle_frame(rx_buf[i], len, sec);
-
-        d->status = 1u << 31;                    // give buffer back
-        // Make sure the DMA sees the change
-        __asm volatile ("dsb");
-        if (ETH_DMASR & (1u << 7)) {             // DMA ran dry
-            // Clear the "receive buffer unavailable" flag
-            ETH_DMASR = 1u << 7;
-            ETH_DMARPDR = 0;                     // restart it
+            d->status = 1u << 31;                // give buffer back
+            // Make sure the DMA sees the change
+            __asm volatile ("dsb");
+            if (ETH_DMASR & (1u << 7)) {         // DMA ran dry
+                // Clear the "receive buffer unavailable" flag
+                ETH_DMASR = 1u << 7;
+                ETH_DMARPDR = 0;                 // restart it
+            }
+            // Advance around the ring
+            i = (i + 1) % RX_COUNT;
         }
-        // Advance around the ring
-        i = (i + 1) % RX_COUNT;
+
+        // ----- nothing left to do? sleep until an interrupt -----
+        // "wfi" (wait for interrupt) stops the CPU clock until any
+        // interrupt arrives: a received frame, the 1 ms tick, or a
+        // console character going out. So the loop still comes
+        // round at least 1000 times a second for its timed jobs,
+        // and at once when a frame arrives.
+        //
+        // The order matters. If we checked the ring and THEN went
+        // to sleep, a frame arriving between the two steps would
+        // be missed until the next tick. So interrupts are held
+        // back first ("cpsid i"). An interrupt that arrives while
+        // they are held back is remembered, and wfi does not sleep
+        // (or wakes at once) when one is waiting. "cpsie i" then
+        // lets its handler run.
+        __asm volatile ("cpsid i");
+        // Sleep unless another frame is already waiting
+        if (!link_up || (rx_desc[i].status & (1u << 31)))
+            __asm volatile ("wfi");
+        __asm volatile ("cpsie i");
     }
 }

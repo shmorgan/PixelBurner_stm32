@@ -1,14 +1,14 @@
 {
-  "name": "sACNTest",
+  "name": "pixelburner",
   "source_ide": "STM32CubeIDE",
-  "path": "d:\\Claude\\STM32\\sACNTest\\sACNTest",
+  "path": "d:\\Claude\\STM32\\pixelburner\\pixelburner",
   "languages": [
       "C"
   ],
   "configurations": [
     {
       "name": "Debug",
-      "output_filename": "sACNTest",
+      "output_filename": "pixelburner",
       "type": "Executable",
       "toolchain_type": "GCC",
       "toolchain_prefix": "arm-none-eabi-",
@@ -112,9 +112,9 @@
             {
               "type": "c_linker",
               "options": {
-                      "option.script": "-T\"D:/Claude/STM32/sACNTest/sACNTest/STM32F767ZITX_FLASH.ld\"",
+                      "option.script": "-T\"D:/Claude/STM32/pixelburner/pixelburner/STM32F767ZITX_FLASH.ld\"",
                       "option.systemcalls": "--specs=nosys.specs",
-                      "option.map": "-Wl,-Map=\"sACNTest.map\"",
+                      "option.map": "-Wl,-Map=\"pixelburner.map\"",
                       "option.gcsections": "-Wl,--gc-sections",
                       "option.static": "-static",
                       "option.generate.secure.lib": "-Wl,--cmse-implib -Wl,--out-implib=./secure_nsclib.o",
@@ -126,9 +126,9 @@
                   "-mthumb",
                   "--specs=nano.specs",
                   "-mcpu=cortex-m7",
-                  "-T\"D:/Claude/STM32/sACNTest/sACNTest/STM32F767ZITX_FLASH.ld\"",
+                  "-T\"D:/Claude/STM32/pixelburner/pixelburner/STM32F767ZITX_FLASH.ld\"",
                   "--specs=nosys.specs",
-                  "-Wl,-Map=\"sACNTest.map\"",
+                  "-Wl,-Map=\"pixelburner.map\"",
                   "-Wl,--gc-sections",
                   "-static"
               ]
@@ -138,7 +138,7 @@
               "options": {
                       "option.script": "-T\"\"",
                       "option.systemcalls": "--specs=nosys.specs",
-                      "option.map": "-Wl,-Map=\"sACNTest.map\"",
+                      "option.map": "-Wl,-Map=\"pixelburner.map\"",
                       "option.gcsections": "-Wl,--gc-sections",
                       "option.static": "-static",
                       "option.generate.secure.lib": "-Wl,--cmse-implib -Wl,--out-implib=./secure_nsclib.o",
@@ -152,7 +152,7 @@
                   "-mcpu=cortex-m7",
                   "-T\"\"",
                   "--specs=nosys.specs",
-                  "-Wl,-Map=\"sACNTest.map\"",
+                  "-Wl,-Map=\"pixelburner.map\"",
                   "-Wl,--gc-sections",
                   "-static"
               ]
@@ -175,7 +175,7 @@
     },
     {
       "name": "Release",
-      "output_filename": "sACNTest",
+      "output_filename": "pixelburner",
       "type": "Executable",
       "toolchain_type": "GCC",
       "toolchain_prefix": "arm-none-eabi-",
@@ -270,9 +270,9 @@
             {
               "type": "c_linker",
               "options": {
-                      "option.script": "-T\"D:/Claude/STM32/sACNTest/sACNTest/STM32F767ZITX_FLASH.ld\"",
+                      "option.script": "-T\"D:/Claude/STM32/pixelburner/pixelburner/STM32F767ZITX_FLASH.ld\"",
                       "option.systemcalls": "--specs=nosys.specs",
-                      "option.map": "-Wl,-Map=\"sACNTest.map\"",
+                      "option.map": "-Wl,-Map=\"pixelburner.map\"",
                       "option.gcsections": "-Wl,--gc-sections",
                       "option.static": "-static",
                       "option.generate.secure.lib": "-Wl,--cmse-implib -Wl,--out-implib=./secure_nsclib.o",
@@ -284,9 +284,9 @@
                   "-mthumb",
                   "--specs=nano.specs",
                   "-mcpu=cortex-m7",
-                  "-T\"D:/Claude/STM32/sACNTest/sACNTest/STM32F767ZITX_FLASH.ld\"",
+                  "-T\"D:/Claude/STM32/pixelburner/pixelburner/STM32F767ZITX_FLASH.ld\"",
                   "--specs=nosys.specs",
-                  "-Wl,-Map=\"sACNTest.map\"",
+                  "-Wl,-Map=\"pixelburner.map\"",
                   "-Wl,--gc-sections",
                   "-static"
               ]
@@ -296,7 +296,7 @@
               "options": {
                       "option.script": "-T\"\"",
                       "option.systemcalls": "--specs=nosys.specs",
-                      "option.map": "-Wl,-Map=\"sACNTest.map\"",
+                      "option.map": "-Wl,-Map=\"pixelburner.map\"",
                       "option.gcsections": "-Wl,--gc-sections",
                       "option.static": "-static",
                       "option.generate.secure.lib": "-Wl,--cmse-implib -Wl,--out-implib=./secure_nsclib.o",
@@ -310,7 +310,7 @@
                   "-mcpu=cortex-m7",
                   "-T\"\"",
                   "--specs=nosys.specs",
-                  "-Wl,-Map=\"sACNTest.map\"",
+                  "-Wl,-Map=\"pixelburner.map\"",
                   "-Wl,--gc-sections",
                   "-static"
               ]

@@ -50,13 +50,12 @@ void pin_af(uint32_t port, int pin, uint32_t af);
 
 // Console output on the ST-LINK COM port (115200 8N1). Everything
 // printed is also copied into event_log for the web page.
+// These never wait: the text is queued and an interrupt sends it
+// in the background. Do not call them from an interrupt handler.
 void put_char(char c);
 void print(const char *s);
 void print_num(uint32_t v);
 void print_ip(const uint8_t *ip);
-
-// Restart the chip, exactly like pressing the black RESET button.
-void system_reset(void);
 
 // Recent console messages (zero-terminated text)
 extern char     event_log[];
