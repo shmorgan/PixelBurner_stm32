@@ -1,0 +1,6 @@
+# Build output: recreated by CMake, never committed
+build/
+
+# Network captures can contain other traffic from the local network
+*.pcapng
+*.pcap
