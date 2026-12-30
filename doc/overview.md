@@ -13,7 +13,8 @@ hardware features it leans on (DMA above all) matter so much.
 
 pixelburner was written by Claude, Anthropic's AI model, and directed by Stephen
 Morgan, who decided what it should do and how it should be built. The source code
-is kept at [github.com/shmorgan/PixelBurner_stm32](https://github.com/shmorgan/PixelBurner_stm32).
+is kept at [github.com/shmorgan/PixelBurner_stm32](https://github.com/shmorgan/PixelBurner_stm32),
+and is free software under the GNU General Public License, version 3.
 
 ## Contents
 
