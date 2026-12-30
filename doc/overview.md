@@ -11,6 +11,10 @@ speaks is implemented in the source files described here.
 This document explains what the code does, how the parts fit together, and why the
 hardware features it leans on (DMA above all) matter so much.
 
+pixelburner was written by Claude, Anthropic's AI model, and directed by Stephen
+Morgan, who decided what it should do and how it should be built. The source code
+is kept at [github.com/shmorgan/PixelBurner_stm32](https://github.com/shmorgan/PixelBurner_stm32).
+
 ## Contents
 
 1. [Features](#1-features)
@@ -37,7 +41,7 @@ hardware features it leans on (DMA above all) matter so much.
 | Synchronization | E1.31 universe sync: when the sender uses it, new data is held back and every universe is shown at the same moment, on the sync packet |
 | Colour order | GRB, RGB or any of the other four orders, chosen per output |
 | Choice of output pins | Nine pins, selectable per output from the web page |
-| Web interface | Four tabs: Status (with a live pixel preview of both strips), Stats, Settings, and About (the version, and this document, served by the board itself) |
+| Web interface | Four tabs: Status (with a live pixel preview of both strips), Stats, Settings, and About (the version, a link to the source code, and this document, served by the board itself) |
 | Statistics | Counters on the Stats tab: frames and packets per second, every universe received and who sends it, lost packets, timeouts, frames dropped by the hardware |
 | Version number | Kept in one checked-in file (`Inc/version.h`), shown on the About tab and in the console banner |
 | Settings kept in flash | Survive power off; factory reset with the blue USER button |
@@ -106,7 +110,7 @@ Section 6 explains how.
 | `Src/config.c` | The settings record, storing it in flash, and putting new settings to use |
 | `Inc/board.h` | Register access and the services `main.c` offers every file (time, console, pin setup) |
 | `Inc/net.h` | The network helpers `main.c` offers (`tx_buf`, `eth_send`, `udp_send`, checksums), and its counters |
-| `Inc/version.h` | The version number: one line, shown on the About tab and in the console banner |
+| `Inc/version.h` | The version number: one line, shown on the About tab and in the console banner. Also the address of the source code's repository, shown as a link on the About tab |
 | `Inc/*.h` (others) | One header per source file, listing what it offers |
 
 ### Who calls whom
@@ -915,7 +919,7 @@ Every page has the same four tabs across the top.
 | | `/stats?reset` | Sets all the counters to 0 and sends the browser back to `/stats` |
 | Settings | `/config` | The settings form |
 | | `/save` | Receives the form, checks it, stores it, and puts it to use |
-| About | `/about` | The program's version, then this document |
+| About | `/about` | The program's version, a link to its source code, then this document |
 | | `/overview.md` | The text of this document, fetched by the About page in parts |
 
 **The pixel preview.** With up to 2000 pixels, a complete HTML square for every
@@ -1046,7 +1050,7 @@ output no longer uses; all other counters carry on.
 ### The version number
 
 The program's version is written down in exactly one place, the file
-`Inc/version.h`, as three numbers such as `1.0.0`. It is shown in two places:
+`Inc/version.h`, as three numbers such as `1.0.1`. It is shown in two places:
 
 - at the top of the About tab, above this document
 - in the first line the console prints after a reset
@@ -1061,11 +1065,17 @@ When one number goes up, the ones after it go back to 0. The file is checked in
 with the rest of the code, so the number travels with the source: change it in
 the same commit as the change it describes.
 
+The same file holds `REPO_URL`, the address of the repository the source code
+is kept in: [github.com/shmorgan/PixelBurner_stm32](https://github.com/shmorgan/PixelBurner_stm32).
+The About tab shows it as a link under the version, so the code a board runs
+can be found from the board's own web page. The link leaves the board, so it
+only works on a computer that can also reach the internet.
+
 ### The About tab
 
-The About tab shows the program's version (written by `web.c`) and, below it,
-the document you are reading, straight from the board. Three things make the
-document work:
+The About tab shows the program's version and the link to its repository (both
+written by `web.c`) and, below them, the document you are reading, straight
+from the board. Three things make the document work:
 
 ```
    at build time                            in the browser

@@ -9,8 +9,8 @@
 //   GET  /stats?reset   sets those counters to 0, then goes back
 //   GET  /config        the settings form
 //   POST /save          the form's answer: check, store, start using
-//   GET  /about         the About tab: the program's version, then
-//                       doc/overview.md
+//   GET  /about         the About tab: the program's version, a
+//                       link to its repository, then doc/overview.md
 //   GET  /overview.md   that document's text, handed out in parts
 //
 // FILES BUILT INTO THE PROGRAM
@@ -622,8 +622,9 @@ static void page_config(void)
 // ==================== THE ABOUT TAB ====================
 
 /*
- * The About page. Only the top of it is written here: the tabs
- * and the program's version. The rest is the file about.html,
+ * The About page. Only the top of it is written here: the tabs,
+ * the program's version and a link to the repository its source
+ * code is kept in. The rest is the file about.html,
  * sent straight from flash after it.
  *
  * Inputs : body, body_len - set to the file to send after the page
@@ -632,10 +633,17 @@ static void page_about(const char **body, uint32_t *body_len)
 {
     web(HTTP_OK);
     page_top(TAB_ABOUT);
-    // VERSION is text from version.h, such as "1.0.0". Written
+    // VERSION is text from version.h, such as "1.0.1". Written
     // next to other text in quotes, the compiler joins them all
     // into one piece.
     web("<p>" HOST_NAME " version <b>" VERSION "</b>");
+    // A link to the repository the source code is kept in.
+    // REPO_URL (version.h too) is used twice: once as the address
+    // the link goes to, and once as the words the reader clicks.
+    // The address sits in '...' because it contains : and /
+    // characters. Note the link leaves the board: it only works on
+    // a computer that can also reach the internet.
+    web("<p>Source code: <a href='" REPO_URL "'>" REPO_URL "</a>");
     *body = about_html;
     *body_len = about_html_end - about_html;
 }
